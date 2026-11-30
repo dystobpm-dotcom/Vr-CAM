@@ -7,6 +7,7 @@ import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -54,7 +55,7 @@ class MainActivity : Activity() {
     private var cam: HaCam? = null
 
     @Volatile private var live = false
-    private var flipped = true
+    private var flipped = false
     private var lastPhotoUri: Uri? = null
 
     private val permReceiver = object : BroadcastReceiver() {
@@ -76,6 +77,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
         usb = getSystemService(Context.USB_SERVICE) as UsbManager
         buildUi()
 
@@ -129,10 +131,9 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             layoutParams = LinearLayout.LayoutParams(w, w / 2)
         }
-        textureView = TextureView(this).apply { rotation = 180f }
+        textureView = TextureView(this)
         imageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            rotation = 180f
         }
         box.addView(textureView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         box.addView(imageView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
