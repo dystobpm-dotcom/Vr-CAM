@@ -51,7 +51,8 @@ class MainActivity : Activity() {
     private lateinit var textureView: TextureView
     private lateinit var liveButton: Button
     private lateinit var recButton: Button
-    private val rec = Mp4Recorder { log(it) }
+    @Volatile private var pipe: GlPipeline? = null
+    private val recLock = Any()
     private var recUri: Uri? = null
 
     private val io: ExecutorService = Executors.newSingleThreadExecutor()
@@ -230,7 +231,19 @@ class MainActivity : Activity() {
         liveButton.text = "Live ■"
         imageView.visibility = View.INVISIBLE
         io.execute {
-            val surface = Surface(st)
+            val gl = GlPipeline(st, this::log)
+            val surface = gl.inputSurface
+            if (surface == null) {
+                log("Initialisation OpenGL échouée")
+                gl.release()
+                live = false
+                runOnUiThread {
+                    liveButton.text = "Live ▶"
+                    imageView.visibility = View.VISIBLE
+                }
+                return@execute
+            }
+            pipe = gl
             val dec = LiveDecoder(surface, this::log)
             if (c.startLiveView()) {
                 var frames = 0
@@ -242,7 +255,6 @@ class MainActivity : Activity() {
                         continue
                     }
                     dec.feed(f)
-                    rec.feed(f)
                     frames++
                     val now = System.currentTimeMillis()
                     if (now - t0 >= 2000) {
@@ -256,7 +268,8 @@ class MainActivity : Activity() {
             live = false
             stopRecording()
             dec.release()
-            surface.release()
+            pipe = null
+            gl.release()
             runOnUiThread {
                 liveButton.text = "Live ▶"
                 imageView.visibility = View.VISIBLE
@@ -266,11 +279,16 @@ class MainActivity : Activity() {
     }
 
     private fun toggleRec() {
-        if (recUri != null) {
-            stopRecording()
-            return
-        }
-        if (!live) return log("Lance d'abord le live")
+        Thread {
+            synchronized(recLock) {
+                if (recUri != null) finishRec() else startRec()
+            }
+        }.start()
+    }
+
+    private fun startRec() {
+        val g = pipe
+        if (!live || g == null) return log("Lance d'abord le live")
         try {
             val v = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, "cam360_video_${stamp()}.mp4")
@@ -285,9 +303,10 @@ class MainActivity : Activity() {
                 contentResolver.delete(u, null, null)
                 return log("Ouverture du fichier vidéo impossible")
             }
-            if (rec.begin(p)) {
+            if (g.startRecording(p)) {
                 recUri = u
-                recButton.text = "Stop ■"
+                runOnUiThread { recButton.text = "Stop ■" }
+                log("Enregistrement démarré (couleurs corrigées)")
             } else {
                 contentResolver.delete(u, null, null)
             }
@@ -296,10 +315,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun stopRecording() {
+    private fun finishRec() {
         val u = recUri ?: return
         recUri = null
-        rec.end()
+        pipe?.stopRecording()
         try {
             val v = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
             contentResolver.update(u, v, null, null)
@@ -308,6 +327,10 @@ class MainActivity : Activity() {
             log("Erreur finalisation vidéo : ${e.message}")
         }
         runOnUiThread { recButton.text = "Enregistrer ●" }
+    }
+
+    private fun stopRecording() {
+        synchronized(recLock) { finishRec() }
     }
 
     private fun takePhoto() {
@@ -322,10 +345,17 @@ class MainActivity : Activity() {
                 status("Photo échouée (voir le journal)")
                 return@execute
             }
-            lastPhotoUri = saveDownload("cam360_photo_${stamp()}.jpg", "image/jpeg", p)
-            val o = BitmapFactory.Options().apply { inSampleSize = 4 }
-            BitmapFactory.decodeByteArray(p, 0, p.size, o)?.let { b ->
-                runOnUiThread { imageView.setImageBitmap(b) }
+            val name = stamp()
+            lastPhotoUri = saveDownload("cam360_photo_$name.jpg", "image/jpeg", p)
+            val o = BitmapFactory.Options().apply { inMutable = true }
+            val raw = BitmapFactory.decodeByteArray(p, 0, p.size, o)
+            if (raw != null) {
+                val fixed = SeamFix.apply(raw)
+                val bos = java.io.ByteArrayOutputStream()
+                fixed.compress(Bitmap.CompressFormat.JPEG, 95, bos)
+                saveDownload("cam360_photo_${name}_corrigee.jpg", "image/jpeg", bos.toByteArray())?.let { lastPhotoUri = it }
+                val small = Bitmap.createScaledBitmap(fixed, fixed.width / 2, fixed.height / 2, true)
+                runOnUiThread { imageView.setImageBitmap(small) }
             }
             status("Photo enregistrée dans Téléchargements/Cam360")
         }
@@ -333,7 +363,7 @@ class MainActivity : Activity() {
 
     private fun viewLast() {
         val u = lastPhotoUri ?: return pickImage()
-        openViewer(u)
+        openViewer(u, false)
     }
 
     @Suppress("DEPRECATION")
@@ -349,21 +379,22 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_PICK && resultCode == RESULT_OK) {
-            data?.data?.let { openViewer(it) }
+            data?.data?.let { openViewer(it, true) }
         }
     }
 
-    private fun decodeForGl(uri: Uri): Bitmap? {
+    private fun decodeForGl(uri: Uri, fix: Boolean): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         var s = 1
         while (maxOf(bounds.outWidth, bounds.outHeight) / s > 4096) s *= 2
-        val o = BitmapFactory.Options().apply { inSampleSize = s }
-        return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
+        val o = BitmapFactory.Options().apply { inSampleSize = s; inMutable = true }
+        val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } ?: return null
+        return if (fix) SeamFix.apply(bmp) else bmp
     }
 
-    private fun openViewer(uri: Uri) {
-        val bmp = decodeForGl(uri) ?: return log("Image illisible")
+    private fun openViewer(uri: Uri, fix: Boolean) {
+        val bmp = decodeForGl(uri, fix) ?: return log("Image illisible")
         log("Visionneuse 360° : ${bmp.width}x${bmp.height}")
         val pano = PanoView(this, bmp, flipped)
         val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
