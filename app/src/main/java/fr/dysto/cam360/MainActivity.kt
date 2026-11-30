@@ -57,6 +57,8 @@ class MainActivity : Activity() {
     private lateinit var urlField: EditText
     private lateinit var keyField: EditText
     @Volatile private var streaming = false
+    private var audioStream: AudioStreamer? = null
+    private var askedMic = false
     @Volatile private var pipe: GlPipeline? = null
     private val recLock = Any()
     private var recUri: Uri? = null
@@ -312,6 +314,14 @@ class MainActivity : Activity() {
     }
 
     private fun toggleStream() {
+        if (!streaming && !askedMic && Build.VERSION.SDK_INT >= 23 &&
+            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            askedMic = true
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 7)
+            log("Autorise le micro, puis appuie de nouveau sur Diffuser")
+            return
+        }
         Thread {
             synchronized(recLock) {
                 if (streaming) {
@@ -330,6 +340,7 @@ class MainActivity : Activity() {
                 if (!pub.connect(url, key)) return@Thread
                 if (g.startStreaming(pub)) {
                     streaming = true
+                    audioStream = AudioStreamer(pub, this::log).also { it.start() }
                     runOnUiThread { streamButton.text = "Stop diffusion ■" }
                     log("Diffusion en cours")
                 } else {
@@ -342,6 +353,8 @@ class MainActivity : Activity() {
     private fun stopStreamUi() {
         if (!streaming) return
         streaming = false
+        audioStream?.stop()
+        audioStream = null
         pipe?.stopRecording()
         runOnUiThread { streamButton.text = "Diffuser ●" }
     }
