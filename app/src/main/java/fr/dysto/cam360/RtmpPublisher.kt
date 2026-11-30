@@ -55,6 +55,8 @@ class RtmpPublisher(private val log: (String) -> Unit) {
     private var vOff = -1L
     private var aOff = -1L
     private var aBase = -1L
+    @Volatile private var lastVTs = 0
+    @Volatile private var lastATs = 0
 
     // ------------------------------------------------------------------ lecture
 
@@ -488,7 +490,7 @@ class RtmpPublisher(private val log: (String) -> Unit) {
                     val now = System.currentTimeMillis()
                     if (now - lastStat > 3000) {
                         lastStat = now
-                        log("RTMP stats : vidéo $vSent, audio $aSent, ${bSent / 1024} Ko, file ${queue.size}")
+                        log("RTMP stats : vidéo $vSent, audio $aSent, ${bSent / 1024} Ko, file ${queue.size}, ts v=$lastVTs a=$lastATs")
                     }
                 }
             } catch (e: Exception) {
@@ -584,7 +586,8 @@ class RtmpPublisher(private val log: (String) -> Unit) {
             basePts = ptsUs
             vOff = (System.nanoTime() - clock0) / 1_000_000
         }
-        val ts = (vOff + (ptsUs - basePts) / 1000).toInt().coerceAtLeast(0)
+        val ts = (vOff + (ptsUs - basePts) / 1000).toInt().coerceAtLeast(lastVTs)
+        lastVTs = ts
         val o = ByteArrayOutputStream(annexB.size + 16)
         o.write(if (key) 0x17 else 0x27)
         o.write(1)
@@ -615,7 +618,8 @@ class RtmpPublisher(private val log: (String) -> Unit) {
             aBase = ptsUs
             aOff = (System.nanoTime() - clock0) / 1_000_000
         }
-        val ts = (aOff + (ptsUs - aBase) / 1000).toInt().coerceAtLeast(0)
+        val ts = (aOff + (ptsUs - aBase) / 1000).toInt().coerceAtLeast(lastATs)
+        lastATs = ts
         val o = ByteArray(raw.size + 2)
         o[0] = 0xAF.toByte()
         o[1] = 1
