@@ -47,11 +47,13 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
     private var progEst = 0
     private var fbo = 0
     private var estTex = 0
-    private val g1 = floatArrayOf(1f, 1f, 1f)
-    private val g2 = floatArrayOf(1f, 1f, 1f)
+    private val ga1 = floatArrayOf(1f, 1f, 1f)
+    private val ga2 = floatArrayOf(1f, 1f, 1f)
+    private val gb1 = FloatArray(36)
+    private val gb2 = FloatArray(36)
     private var gainsInit = false
     private var frameNo = 0
-    private val estBuf = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder())
+    private val estBuf = ByteBuffer.allocateDirect(192).order(ByteOrder.nativeOrder())
     private val quad = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer().also {
         it.put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
         it.position(0)
@@ -74,20 +76,26 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
         "varying vec2 vUv;\n" +
         "uniform samplerExternalOES uTex;\n" +
         "uniform mat4 uTm;\n" +
-        "uniform vec3 uG1;\n" +
-        "uniform vec3 uG2;\n" +
+        "uniform vec3 uA1;\n" +
+        "uniform vec3 uA2;\n" +
+        "uniform vec3 uB1[12];\n" +
+        "uniform vec3 uB2[12];\n" +
         "void main(){\n" +
         "  vec3 c = texture2D(uTex, (uTm * vec4(vUv, 0.0, 1.0)).xy).rgb;\n" +
         "  float u = vUv.x;\n" +
-        "  vec3 g = vec3(1.0);\n" +
-        "  if (u >= 0.75) { g = sqrt(mix(uG2, uG1, (u - 0.75) * 2.0)); }\n" +
-        "  else if (u <= 0.25) { g = sqrt(mix(uG2, uG1, (u + 0.25) * 2.0)); }\n" +
-        "  else {\n" +
-        "    float k1 = 1.0 - smoothstep(0.0, 0.09, abs(u - 0.25));\n" +
-        "    float k2 = 1.0 - smoothstep(0.0, 0.09, abs(u - 0.75));\n" +
-        "    g = pow(1.0 / sqrt(uG1), vec3(k1)) * pow(1.0 / sqrt(uG2), vec3(k2));\n" +
+        "  if (u > 0.25 && u < 0.75) { gl_FragColor = vec4(c, 1.0); return; }\n" +
+        "  float vf = clamp(vUv.y * 12.0 - 0.5, 0.0, 11.0);\n" +
+        "  vec3 b1 = vec3(0.0);\n" +
+        "  vec3 b2 = vec3(0.0);\n" +
+        "  for (int i = 0; i < 12; i++) {\n" +
+        "    float w = max(0.0, 1.0 - abs(vf - float(i)));\n" +
+        "    b1 += uB1[i] * w;\n" +
+        "    b2 += uB2[i] * w;\n" +
         "  }\n" +
-        "  gl_FragColor = vec4(clamp(c * g, 0.0, 1.0), 1.0);\n" +
+        "  float t = u >= 0.75 ? (u - 0.75) * 2.0 : (u + 0.25) * 2.0;\n" +
+        "  vec3 ga = mix(uA2, uA1, t);\n" +
+        "  vec3 gb = mix(b2, b1, t);\n" +
+        "  gl_FragColor = vec4(clamp(c * ga + gb, 0.0, 1.0), 1.0);\n" +
         "}\n"
 
     private val fsEst = "#extension GL_OES_EGL_image_external : require\n" +
@@ -97,13 +105,15 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
         "uniform mat4 uTm;\n" +
         "void main(){\n" +
         "  float i = floor(gl_FragCoord.x);\n" +
+        "  float j = floor(gl_FragCoord.y);\n" +
+        "  float vc = (j + 0.5) / 12.0;\n" +
         "  float seam = i < 2.0 ? 0.25 : 0.75;\n" +
         "  float side = mod(i, 2.0) < 0.5 ? -1.0 : 1.0;\n" +
         "  float uc = seam + side * 0.035;\n" +
         "  vec3 s = vec3(0.0);\n" +
         "  for (int a = 0; a < 6; a++) {\n" +
         "    for (int b = 0; b < 6; b++) {\n" +
-        "      vec2 uv = vec2(uc + (float(a) - 2.5) * 0.006, 0.35 + float(b) * 0.06);\n" +
+        "      vec2 uv = vec2(uc + (float(a) - 2.5) * 0.006, vc + (float(b) - 2.5) * 0.012);\n" +
         "      s += texture2D(uTex, (uTm * vec4(uv, 0.0, 1.0)).xy).rgb;\n" +
         "    }\n" +
         "  }\n" +
@@ -178,7 +188,7 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
         GLES20.glGenTextures(1, t, 0)
         estTex = t[0]
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, estTex)
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 4, 1, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 4, 12, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
         GLES20.glGenFramebuffers(1, t, 0)
@@ -205,32 +215,83 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
         GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uTex"), 0)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "uTm"), 1, false, tm, 0)
         if (prog == progMain) {
-            GLES20.glUniform3f(GLES20.glGetUniformLocation(prog, "uG1"), g1[0], g1[1], g1[2])
-            GLES20.glUniform3f(GLES20.glGetUniformLocation(prog, "uG2"), g2[0], g2[1], g2[2])
+            GLES20.glUniform3f(GLES20.glGetUniformLocation(prog, "uA1"), ga1[0], ga1[1], ga1[2])
+            GLES20.glUniform3f(GLES20.glGetUniformLocation(prog, "uA2"), ga2[0], ga2[1], ga2[2])
+            GLES20.glUniform3fv(GLES20.glGetUniformLocation(prog, "uB1"), 12, gb1, 0)
+            GLES20.glUniform3fv(GLES20.glGetUniformLocation(prog, "uB2"), 12, gb2, 0)
         }
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(pos)
     }
 
+    private val na1 = FloatArray(3)
+    private val na2 = FloatArray(3)
+    private val nb1 = FloatArray(36)
+    private val nb2 = FloatArray(36)
+
+    private fun smoothRows(v: FloatArray) {
+        val o = v.copyOf()
+        for (j in 0 until 12) {
+            val p = maxOf(j - 1, 0)
+            val q = minOf(j + 1, 11)
+            for (c in 0..2) v[j * 3 + c] = (o[p * 3 + c] + 2f * o[j * 3 + c] + o[q * 3 + c]) / 4f
+        }
+    }
+
+    /** Ajuste A = a*B + b (a global, b par tranche) pour un joint ; x = objectif latéral, y = objectif central. */
+    private fun fit(x: FloatArray, y: FloatArray, outA: FloatArray, outB: FloatArray) {
+        for (c in 0..2) {
+            var mx = 0f
+            var my = 0f
+            for (j in 0 until 12) { mx += x[j * 3 + c]; my += y[j * 3 + c] }
+            mx /= 12f
+            my /= 12f
+            var cov = 0f
+            var vr = 0f
+            for (j in 0 until 12) {
+                val dx = x[j * 3 + c] - mx
+                cov += dx * (y[j * 3 + c] - my)
+                vr += dx * dx
+            }
+            vr /= 12f
+            cov /= 12f
+            val raw = if (vr > 1e-6f) cov / vr else 1f
+            val a = (1f + (raw - 1f) * vr / (vr + 0.01f)).coerceIn(0.6f, 1.5f)
+            outA[c] = a
+            for (j in 0 until 12) outB[j * 3 + c] = (y[j * 3 + c] - a * x[j * 3 + c]).coerceIn(-0.25f, 0.25f)
+        }
+        smoothRows(outB)
+    }
+
+    private val x1 = FloatArray(36)
+    private val y1 = FloatArray(36)
+    private val x2 = FloatArray(36)
+    private val y2 = FloatArray(36)
+
     private fun estimate() {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
-        GLES20.glViewport(0, 0, 4, 1)
+        GLES20.glViewport(0, 0, 4, 12)
         drawQuad(progEst)
         estBuf.clear()
-        GLES20.glReadPixels(0, 0, 4, 1, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, estBuf)
+        GLES20.glReadPixels(0, 0, 4, 12, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, estBuf)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        fun px(i: Int, c: Int) = (estBuf.get(i * 4 + c).toInt() and 255).toFloat() + 1f
+        fun px(i: Int, j: Int, c: Int) = (estBuf.get((j * 4 + i) * 4 + c).toInt() and 255) / 255f
+        for (j in 0 until 12) for (c in 0..2) {
+            x1[j * 3 + c] = px(0, j, c)   // objectif latéral, joint 1/4
+            y1[j * 3 + c] = px(1, j, c)   // objectif central, joint 1/4
+            y2[j * 3 + c] = px(2, j, c)   // objectif central, joint 3/4
+            x2[j * 3 + c] = px(3, j, c)   // objectif latéral, joint 3/4
+        }
+        fit(x1, y1, na1, nb1)
+        fit(x2, y2, na2, nb2)
+        val k = if (gainsInit) 0.15f else 1f
         for (c in 0..2) {
-            // objectif de gauche/droite (B) ramené sur l'objectif central (A)
-            val n1 = (px(1, c) / px(0, c)).coerceIn(0.6f, 1.7f)
-            val n2 = (px(2, c) / px(3, c)).coerceIn(0.6f, 1.7f)
-            if (!gainsInit) {
-                g1[c] = n1
-                g2[c] = n2
-            } else {
-                g1[c] += (n1 - g1[c]) * 0.15f
-                g2[c] += (n2 - g2[c]) * 0.15f
-            }
+            ga1[c] += (na1[c] - ga1[c]) * k
+            ga2[c] += (na2[c] - ga2[c]) * k
+        }
+        for (i in 0 until 36) {
+            gb1[i] += (nb1[i] - gb1[i]) * k
+            gb2[i] += (nb2[i] - gb2[i]) * k
         }
         gainsInit = true
     }
