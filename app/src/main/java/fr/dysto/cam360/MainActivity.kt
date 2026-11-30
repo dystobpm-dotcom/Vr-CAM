@@ -50,6 +50,9 @@ class MainActivity : Activity() {
     private lateinit var imageView: ImageView
     private lateinit var textureView: TextureView
     private lateinit var liveButton: Button
+    private lateinit var recButton: Button
+    private val rec = Mp4Recorder { log(it) }
+    private var recUri: Uri? = null
 
     private val io: ExecutorService = Executors.newSingleThreadExecutor()
     private var cam: HaCam? = null
@@ -124,6 +127,8 @@ class MainActivity : Activity() {
         liveButton = button("Live ▶") { toggleLive() }
         root.addView(row(button("Connexion") { connect() }, liveButton))
         root.addView(row(button("Photo") { takePhoto() }, button("Voir 360°") { viewLast() }))
+        recButton = button("Enregistrer ●") { toggleRec() }
+        root.addView(row(recButton))
         root.addView(row(button("Retourner 180°") { flip() }, button("Ouvrir une photo") { pickImage() }))
 
         val w = resources.displayMetrics.widthPixels - dp(24)
@@ -237,6 +242,7 @@ class MainActivity : Activity() {
                         continue
                     }
                     dec.feed(f)
+                    rec.feed(f)
                     frames++
                     val now = System.currentTimeMillis()
                     if (now - t0 >= 2000) {
@@ -248,6 +254,7 @@ class MainActivity : Activity() {
                 c.stopLiveView()
             }
             live = false
+            stopRecording()
             dec.release()
             surface.release()
             runOnUiThread {
@@ -256,6 +263,51 @@ class MainActivity : Activity() {
             }
             status("Connecté à la caméra")
         }
+    }
+
+    private fun toggleRec() {
+        if (recUri != null) {
+            stopRecording()
+            return
+        }
+        if (!live) return log("Lance d'abord le live")
+        try {
+            val v = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, "cam360_video_${stamp()}.mp4")
+                put(MediaStore.Downloads.MIME_TYPE, "video/mp4")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Cam360")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val u = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+                ?: return log("Création du fichier vidéo impossible")
+            val p = contentResolver.openFileDescriptor(u, "rw")
+            if (p == null) {
+                contentResolver.delete(u, null, null)
+                return log("Ouverture du fichier vidéo impossible")
+            }
+            if (rec.begin(p)) {
+                recUri = u
+                recButton.text = "Stop ■"
+            } else {
+                contentResolver.delete(u, null, null)
+            }
+        } catch (e: Exception) {
+            log("Erreur enregistrement : ${e.message}")
+        }
+    }
+
+    private fun stopRecording() {
+        val u = recUri ?: return
+        recUri = null
+        rec.end()
+        try {
+            val v = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            contentResolver.update(u, v, null, null)
+            log("Vidéo enregistrée dans Téléchargements/Cam360")
+        } catch (e: Exception) {
+            log("Erreur finalisation vidéo : ${e.message}")
+        }
+        runOnUiThread { recButton.text = "Enregistrer ●" }
     }
 
     private fun takePhoto() {
