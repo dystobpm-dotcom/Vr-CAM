@@ -1,21 +1,29 @@
 package fr.dysto.cam360
 
 import android.app.Activity
+import android.app.Dialog
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.Surface
+import android.view.TextureView
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -26,11 +34,12 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
-/** Écran de test : connexion, aperçu live, photo, et sauvegarde des données brutes pour analyse. */
+/** Écran de test : connexion, live H.264, photo 360° et visionneuse sphérique. */
 class MainActivity : Activity() {
 
     private companion object {
         const val ACTION_PERM = "fr.dysto.cam360.USB_PERMISSION"
+        const val REQ_PICK = 42
     }
 
     private lateinit var usb: UsbManager
@@ -38,14 +47,15 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var logScroll: ScrollView
     private lateinit var imageView: ImageView
+    private lateinit var textureView: TextureView
     private lateinit var liveButton: Button
 
     private val io: ExecutorService = Executors.newSingleThreadExecutor()
     private var cam: HaCam? = null
 
     @Volatile private var live = false
-    @Volatile private var lastFrame: ByteArray? = null
-    private var firstFrameSaved = false
+    private var flipped = true
+    private var lastPhotoUri: Uri? = null
 
     private val permReceiver = object : BroadcastReceiver() {
         @Suppress("DEPRECATION")
@@ -86,7 +96,7 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    // ---------------------------------------------------------------- interface
+    // ------------------------------------------------------------------ interface
 
     private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
 
@@ -94,6 +104,10 @@ class MainActivity : Activity() {
         text = label
         setOnClickListener { onClick() }
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+    }
+
+    private fun row(vararg b: Button) = LinearLayout(this).apply {
+        b.forEach { addView(it) }
     }
 
     private fun buildUi() {
@@ -106,25 +120,23 @@ class MainActivity : Activity() {
         root.addView(statusView)
 
         liveButton = button("Live ▶") { toggleLive() }
-        val row1 = LinearLayout(this).apply {
-            addView(button("Connexion") { connect() })
-            addView(liveButton)
-        }
-        val row2 = LinearLayout(this).apply {
-            addView(button("Photo") { takePhoto() })
-            addView(button("Sauver trame") { saveLastFrame() })
-        }
-        root.addView(row1)
-        root.addView(row2)
+        root.addView(row(button("Connexion") { connect() }, liveButton))
+        root.addView(row(button("Photo") { takePhoto() }, button("Voir 360°") { viewLast() }))
+        root.addView(row(button("Retourner 180°") { flip() }, button("Ouvrir une photo") { pickImage() }))
 
-        imageView = ImageView(this).apply {
-            adjustViewBounds = true
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(200),
-            )
+        val w = resources.displayMetrics.widthPixels - dp(24)
+        val box = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = LinearLayout.LayoutParams(w, w / 2)
         }
-        root.addView(imageView)
+        textureView = TextureView(this).apply { rotation = 180f }
+        imageView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            rotation = 180f
+        }
+        box.addView(textureView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        box.addView(imageView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(box)
 
         logView = TextView(this).apply {
             textSize = 11f
@@ -133,9 +145,7 @@ class MainActivity : Activity() {
         }
         logScroll = ScrollView(this).apply {
             addView(logView)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
-            )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         root.addView(logScroll)
         setContentView(root)
@@ -151,7 +161,14 @@ class MainActivity : Activity() {
 
     private fun status(msg: String) = runOnUiThread { statusView.text = msg }
 
-    // ---------------------------------------------------------------- actions
+    private fun flip() {
+        flipped = !flipped
+        val r = if (flipped) 180f else 0f
+        textureView.rotation = r
+        imageView.rotation = r
+    }
+
+    // ------------------------------------------------------------------ actions
 
     private fun connect() {
         if (cam != null) {
@@ -199,53 +216,43 @@ class MainActivity : Activity() {
         val c = cam ?: return log("Pas connecté")
         if (live) {
             live = false
-            liveButton.text = "Live ▶"
             return
         }
+        val st = textureView.surfaceTexture
+        if (!textureView.isAvailable || st == null) return log("Zone vidéo pas prête, réessaie")
         live = true
         liveButton.text = "Live ■"
+        imageView.visibility = View.INVISIBLE
         io.execute {
-            if (!c.startLiveView()) {
-                live = false
-                runOnUiThread { liveButton.text = "Live ▶" }
-                return@execute
-            }
-            var frames = 0
-            var t0 = System.currentTimeMillis()
-            var warnedFormat = false
-            var empties = 0
-            while (live) {
-                val f = c.liveFrame() ?: break
-                if (f.isEmpty()) {
-                    // La caméra n'a pas encore d'image prête : on réessaie sans rien afficher.
-                    if (empties++ % 50 == 0) log("Trame vide reçue ($empties)")
-                    Thread.sleep(40)
-                    continue
+            val surface = Surface(st)
+            val dec = LiveDecoder(surface, this::log)
+            if (c.startLiveView()) {
+                var frames = 0
+                var t0 = System.currentTimeMillis()
+                while (live) {
+                    val f = c.liveFrame() ?: break
+                    if (f.isEmpty()) {
+                        Thread.sleep(30)
+                        continue
+                    }
+                    dec.feed(f)
+                    frames++
+                    val now = System.currentTimeMillis()
+                    if (now - t0 >= 2000) {
+                        status("Live : %.1f img/s".format(frames * 1000f / (now - t0)))
+                        frames = 0
+                        t0 = now
+                    }
                 }
-                empties = 0
-                lastFrame = f
-                val bmp = BitmapFactory.decodeByteArray(f, 0, f.size)
-                if (bmp != null) {
-                    runOnUiThread { imageView.setImageBitmap(bmp) }
-                } else if (!warnedFormat) {
-                    warnedFormat = true
-                    log("Image non décodable comme JPEG/PNG. Début : ${HaCam.hex(f, 16)}")
-                }
-                if (!firstFrameSaved) {
-                    firstFrameSaved = true
-                    saveDownload("cam360_premiere_trame_${stamp()}.bin", "application/octet-stream", f)
-                }
-                frames++
-                val now = System.currentTimeMillis()
-                if (now - t0 >= 2000) {
-                    status("Live : %.1f img/s".format(frames * 1000f / (now - t0)))
-                    frames = 0
-                    t0 = now
-                }
+                c.stopLiveView()
             }
             live = false
-            c.stopLiveView()
-            runOnUiThread { liveButton.text = "Live ▶" }
+            dec.release()
+            surface.release()
+            runOnUiThread {
+                liveButton.text = "Live ▶"
+                imageView.visibility = View.VISIBLE
+            }
             status("Connecté à la caméra")
         }
     }
@@ -256,36 +263,69 @@ class MainActivity : Activity() {
         io.execute {
             status("Prise de vue…")
             val p = c.takePicture(0) { t ->
-                val tj = t.size > 2 && t[0] == 0xFF.toByte() && t[1] == 0xD8.toByte()
-                saveDownload(
-                    "cam360_miniature_${stamp()}." + if (tj) "jpg" else "bin",
-                    if (tj) "image/jpeg" else "application/octet-stream",
-                    t,
-                )
+                saveDownload("cam360_miniature_${stamp()}.jpg", "image/jpeg", t)
             }
             if (p == null) {
                 status("Photo échouée (voir le journal)")
                 return@execute
             }
-            val jpeg = p.size > 2 && p[0] == 0xFF.toByte() && p[1] == 0xD8.toByte()
-            val ext = if (jpeg) "jpg" else "bin"
-            saveDownload("cam360_photo_${stamp()}.$ext", if (jpeg) "image/jpeg" else "application/octet-stream", p)
-            BitmapFactory.decodeByteArray(p, 0, p.size)?.let { bmp ->
-                runOnUiThread { imageView.setImageBitmap(bmp) }
+            lastPhotoUri = saveDownload("cam360_photo_${stamp()}.jpg", "image/jpeg", p)
+            val o = BitmapFactory.Options().apply { inSampleSize = 4 }
+            BitmapFactory.decodeByteArray(p, 0, p.size, o)?.let { b ->
+                runOnUiThread { imageView.setImageBitmap(b) }
             }
             status("Photo enregistrée dans Téléchargements/Cam360")
         }
     }
 
-    private fun saveLastFrame() {
-        val f = lastFrame ?: return log("Aucune trame en mémoire (lance le live d'abord)")
-        io.execute { saveDownload("cam360_trame_${stamp()}.bin", "application/octet-stream", f) }
+    private fun viewLast() {
+        val u = lastPhotoUri ?: return pickImage()
+        openViewer(u)
     }
+
+    @Suppress("DEPRECATION")
+    private fun pickImage() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+        }
+        startActivityForResult(i, REQ_PICK)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK && resultCode == RESULT_OK) {
+            data?.data?.let { openViewer(it) }
+        }
+    }
+
+    private fun decodeForGl(uri: Uri): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var s = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / s > 4096) s *= 2
+        val o = BitmapFactory.Options().apply { inSampleSize = s }
+        return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) }
+    }
+
+    private fun openViewer(uri: Uri) {
+        val bmp = decodeForGl(uri) ?: return log("Image illisible")
+        log("Visionneuse 360° : ${bmp.width}x${bmp.height}")
+        val pano = PanoView(this, bmp, flipped)
+        val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        d.setContentView(pano)
+        d.setOnDismissListener { pano.onPause() }
+        d.show()
+        pano.onResume()
+    }
+
+    // ------------------------------------------------------------------ fichiers
 
     private fun stamp() = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
-    private fun saveDownload(name: String, mime: String, data: ByteArray) {
-        try {
+    private fun saveDownload(name: String, mime: String, data: ByteArray): Uri? {
+        return try {
             val v = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
                 put(MediaStore.Downloads.MIME_TYPE, mime)
@@ -294,12 +334,14 @@ class MainActivity : Activity() {
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
             if (uri == null) {
                 log("Sauvegarde impossible : $name")
-                return
+                return null
             }
             contentResolver.openOutputStream(uri)?.use { it.write(data) }
             log("Enregistré : Téléchargements/Cam360/$name (${data.size} o)")
+            uri
         } catch (e: Exception) {
             log("Erreur de sauvegarde : ${e.message}")
+            null
         }
     }
 }
