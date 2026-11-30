@@ -80,8 +80,13 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
         "  vec3 c = texture2D(uTex, (uTm * vec4(vUv, 0.0, 1.0)).xy).rgb;\n" +
         "  float u = vUv.x;\n" +
         "  vec3 g = vec3(1.0);\n" +
-        "  if (u >= 0.75) { g = mix(uG2, uG1, (u - 0.75) * 2.0); }\n" +
-        "  else if (u <= 0.25) { g = mix(uG2, uG1, (u + 0.25) * 2.0); }\n" +
+        "  if (u >= 0.75) { g = sqrt(mix(uG2, uG1, (u - 0.75) * 2.0)); }\n" +
+        "  else if (u <= 0.25) { g = sqrt(mix(uG2, uG1, (u + 0.25) * 2.0)); }\n" +
+        "  else {\n" +
+        "    float k1 = 1.0 - smoothstep(0.0, 0.09, abs(u - 0.25));\n" +
+        "    float k2 = 1.0 - smoothstep(0.0, 0.09, abs(u - 0.75));\n" +
+        "    g = pow(1.0 / sqrt(uG1), vec3(k1)) * pow(1.0 / sqrt(uG2), vec3(k2));\n" +
+        "  }\n" +
         "  gl_FragColor = vec4(clamp(c * g, 0.0, 1.0), 1.0);\n" +
         "}\n"
 
