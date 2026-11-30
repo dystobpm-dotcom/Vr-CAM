@@ -1,6 +1,7 @@
 package fr.dysto.cam360
 
 import android.graphics.Bitmap
+import kotlin.math.abs
 
 /**
  * Corrige la différence de couleur entre les deux objectifs d'une image équirectangulaire.
@@ -39,6 +40,8 @@ object SeamFix {
 
     private fun gain(a: FloatArray, b: FloatArray) = FloatArray(3) { (a[it] / maxOf(b[it], 1f)).coerceIn(0.6f, 1.7f) }
 
+    private fun smooth(x: Float): Float { val t = x.coerceIn(0f, 1f); return t * t * (3f - 2f * t) }
+
     fun apply(src: Bitmap): Bitmap {
         val bmp = if (src.isMutable && src.config == Bitmap.Config.ARGB_8888) src
         else src.copy(Bitmap.Config.ARGB_8888, true)
@@ -55,16 +58,19 @@ object SeamFix {
         val gb = FloatArray(w)
         for (x in 0 until w) {
             val u = (x + 0.5f) / w
-            var t = -1f
-            if (u >= 0.75f) t = (u - 0.75f) * 2f
-            else if (u <= 0.25f) t = (u + 0.25f) * 2f
-            if (t < 0f) {
-                gr[x] = 1f; gg[x] = 1f; gb[x] = 1f
+            val c = FloatArray(3)
+            if (u >= 0.75f || u <= 0.25f) {
+                val t = if (u >= 0.75f) (u - 0.75f) * 2f else (u + 0.25f) * 2f
+                for (i in 0..2) c[i] = Math.sqrt((g2[i] + (g1[i] - g2[i]) * t).toDouble()).toFloat()
             } else {
-                gr[x] = g2[0] + (g1[0] - g2[0]) * t
-                gg[x] = g2[1] + (g1[1] - g2[1]) * t
-                gb[x] = g2[2] + (g1[2] - g2[2]) * t
+                val k1 = 1f - smooth(abs(u - 0.25f) / 0.09f)
+                val k2 = 1f - smooth(abs(u - 0.75f) / 0.09f)
+                for (i in 0..2) {
+                    c[i] = Math.pow(1.0 / Math.sqrt(g1[i].toDouble()), k1.toDouble()).toFloat() *
+                        Math.pow(1.0 / Math.sqrt(g2[i].toDouble()), k2.toDouble()).toFloat()
+                }
             }
+            gr[x] = c[0]; gg[x] = c[1]; gb[x] = c[2]
         }
         val row = IntArray(w)
         for (y in 0 until h) {
