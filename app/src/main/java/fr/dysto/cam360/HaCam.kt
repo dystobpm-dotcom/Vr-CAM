@@ -327,6 +327,22 @@ class HaCam(
         return null
     }
 
+    /**
+     * Sonde en LECTURE SEULE : interroge les commandes 122,2,n (état) / 122,3,n (infos) / 122,5,n (lecture)
+     * pour repérer celles qui renvoient des données (liste de fichiers ?). Les commandes d'action (classe 1) ne sont jamais envoyées.
+     */
+    fun probe() {
+        for (cls in intArrayOf(3, 2, 5)) {
+            for (n in 0..15) {
+                if (cls == 5 && n == 1) continue // flux live
+                val r = transact(c(122, cls, n), 4096)
+                log("SONDE 122,$cls,$n -> ${hex(r, 32)}")
+                Thread.sleep(50)
+            }
+        }
+        log("Sonde terminée")
+    }
+
     // ---------------------------------------------------------------- transport
 
     private fun header(cmd: ByteArray, tag: Int, maxRecv: Int): ByteArray {
