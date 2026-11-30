@@ -12,6 +12,7 @@ class LiveDecoder(
 ) {
     private var codec: MediaCodec? = null
     private var ptsUs = 0L
+    private var t0 = 0L
     private var dead = false
     private var formatLogged = false
     private val info = MediaCodec.BufferInfo()
@@ -75,8 +76,10 @@ class LiveDecoder(
                 if (b != null && d.size <= b.capacity()) {
                     b.clear()
                     b.put(d)
+                    val now = System.nanoTime() / 1000
+                    if (t0 == 0L) t0 = now
+                    ptsUs = maxOf(ptsUs + 1, now - t0)
                     c.queueInputBuffer(idx, 0, d.size, ptsUs, 0)
-                    ptsUs += 66_666
                 } else {
                     c.queueInputBuffer(idx, 0, 0, ptsUs, 0)
                     log("Image trop grande pour le décodeur (${d.size} o)")
