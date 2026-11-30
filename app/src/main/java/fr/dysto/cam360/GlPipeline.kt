@@ -62,6 +62,7 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
     private var enc: MediaCodec? = null
     private var encInput: Surface? = null
     private var muxer: MediaMuxer? = null
+    private var rtmp: RtmpPublisher? = null
     private var pfd: ParcelFileDescriptor? = null
     private var track = -1
     private var muxStarted = false
@@ -332,13 +333,35 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
             val i = e.dequeueOutputBuffer(info, timeoutUs)
             if (i == MediaCodec.INFO_TRY_AGAIN_LATER) return false
             if (i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                val m = muxer ?: return true
-                track = m.addTrack(e.outputFormat)
-                m.start()
-                muxStarted = true
+                val m = muxer
+                val r = rtmp
+                if (m != null) {
+                    track = m.addTrack(e.outputFormat)
+                    m.start()
+                    muxStarted = true
+                } else if (r != null) {
+                    val a = e.outputFormat.getByteBuffer("csd-0")
+                    val b = e.outputFormat.getByteBuffer("csd-1")
+                    if (a != null && b != null) {
+                        val x = ByteArray(a.remaining() + b.remaining())
+                        a.duplicate().get(x, 0, a.remaining())
+                        b.duplicate().get(x, a.remaining(), b.remaining())
+                        r.setConfig(x)
+                    }
+                }
             } else if (i >= 0) {
                 val buf = e.getOutputBuffer(i)
-                if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) info.size = 0
+                val isCfg = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                val r = rtmp
+                if (r != null && buf != null && info.size > 0) {
+                    val bytes = ByteArray(info.size)
+                    buf.position(info.offset)
+                    buf.limit(info.offset + info.size)
+                    buf.get(bytes)
+                    if (isCfg) r.setConfig(bytes)
+                    else r.video(bytes, info.presentationTimeUs, (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0)
+                }
+                if (isCfg) info.size = 0
                 if (buf != null && info.size > 0 && muxStarted) {
                     buf.position(info.offset)
                     buf.limit(info.offset + info.size)
@@ -385,8 +408,46 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
         return ok
     }
 
+    /** Démarre la diffusion RTMP (même rendu corrigé, encodeur 3 Mb/s). Faux en cas d'échec. */
+    fun startStreaming(pub: RtmpPublisher): Boolean {
+        val latch = CountDownLatch(1)
+        var ok = false
+        h.post {
+            try {
+                val f = MediaFormat.createVideoFormat("video/avc", W, H)
+                f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                f.setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
+                f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                f.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                val e = MediaCodec.createEncoderByType("video/avc")
+                e.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val s = e.createInputSurface()
+                e.start()
+                enc = e
+                encInput = s
+                encSurf = EGL14.eglCreateWindowSurface(dpy, cfg, s, intArrayOf(EGL14.EGL_NONE), 0)
+                muxer = null
+                pfd = null
+                rtmp = pub
+                track = -1
+                muxStarted = false
+                recording = true
+                ok = true
+            } catch (e: Exception) {
+                log("Erreur démarrage diffusion : ${e.message}")
+                closeRecording()
+            }
+            latch.countDown()
+        }
+        latch.await(4, TimeUnit.SECONDS)
+        return ok
+    }
+
     private fun closeRecording() {
         recording = false
+        try { rtmp?.close() } catch (_: Exception) {}
+        rtmp = null
         try { enc?.stop() } catch (_: Exception) {}
         try { enc?.release() } catch (_: Exception) {}
         try { if (muxStarted) muxer?.stop() } catch (e: Exception) { log("Erreur fermeture MP4 : ${e.message}") }
