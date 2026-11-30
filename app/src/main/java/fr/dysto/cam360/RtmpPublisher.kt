@@ -14,7 +14,7 @@ import javax.net.ssl.SSLSocketFactory
 class RtmpPublisher(private val log: (String) -> Unit) {
 
     private class Msg(val type: Int, val ts: Int, val sid: Int, val data: ByteArray)
-    private class Pkt(val ts: Int, val data: ByteArray)
+    private class Pkt(val ts: Int, val data: ByteArray, val type: Int = 9)
     private class Cs {
         var ts = 0
         var len = 0
@@ -47,6 +47,14 @@ class RtmpPublisher(private val log: (String) -> Unit) {
     private var pps: ByteArray? = null
     private var configSent = false
     private var basePts = -1L
+    @Volatile private var vSent = 0
+    @Volatile private var aSent = 0
+    @Volatile private var bSent = 0L
+    private var lastStat = 0L
+    private val clock0 = System.nanoTime()
+    private var vOff = -1L
+    private var aOff = -1L
+    private var aBase = -1L
 
     // ------------------------------------------------------------------ lecture
 
@@ -473,7 +481,14 @@ class RtmpPublisher(private val log: (String) -> Unit) {
                 while (open) {
                     val p = queue.take()
                     if (p.ts < 0) break
-                    sendMsg(6, 9, p.ts, streamId, p.data)
+                    sendMsg(if (p.type == 8) 7 else 6, p.type, p.ts, streamId, p.data)
+                    if (p.type == 8) aSent++ else vSent++
+                    bSent += p.data.size
+                    val now = System.currentTimeMillis()
+                    if (now - lastStat > 3000) {
+                        lastStat = now
+                        log("RTMP stats : vidéo $vSent, audio $aSent, ${bSent / 1024} Ko, file ${queue.size}")
+                    }
                 }
             } catch (e: Exception) {
                 if (open) log("RTMP : envoi interrompu (${e.message})")
@@ -564,8 +579,11 @@ class RtmpPublisher(private val log: (String) -> Unit) {
             if (!key) return
             waitKey = false
         }
-        if (basePts < 0) basePts = ptsUs
-        val ts = ((ptsUs - basePts) / 1000).toInt().coerceAtLeast(0)
+        if (basePts < 0) {
+            basePts = ptsUs
+            vOff = (System.nanoTime() - clock0) / 1_000_000
+        }
+        val ts = (vOff + (ptsUs - basePts) / 1000).toInt().coerceAtLeast(0)
         val o = ByteArrayOutputStream(annexB.size + 16)
         o.write(if (key) 0x17 else 0x27)
         o.write(1)
@@ -580,5 +598,27 @@ class RtmpPublisher(private val log: (String) -> Unit) {
             o.write(n, 0, n.size)
         }
         queue.add(Pkt(ts, o.toByteArray()))
+    }
+
+    // ------------------------------------------------------------------ audio AAC
+
+    /** AudioSpecificConfig AAC-LC 44,1 kHz mono. */
+    fun audioConfig() {
+        if (open) queue.add(Pkt(0, byteArrayOf(0xAF.toByte(), 0, 0x12, 0x08), 8))
+    }
+
+    /** Une trame AAC brute (sans ADTS). */
+    fun audio(raw: ByteArray, ptsUs: Long) {
+        if (!open || !configSent) return
+        if (aBase < 0) {
+            aBase = ptsUs
+            aOff = (System.nanoTime() - clock0) / 1_000_000
+        }
+        val ts = (aOff + (ptsUs - aBase) / 1000).toInt().coerceAtLeast(0)
+        val o = ByteArray(raw.size + 2)
+        o[0] = 0xAF.toByte()
+        o[1] = 1
+        System.arraycopy(raw, 0, o, 2, raw.size)
+        queue.add(Pkt(ts, o, 8))
     }
 }
