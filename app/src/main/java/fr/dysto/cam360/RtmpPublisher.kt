@@ -145,6 +145,7 @@ class RtmpPublisher(private val log: (String) -> Unit) {
     /** Messages de contrôle du serveur (taille de morceau, fenêtre d'acquittement, ping). */
     private fun control(m: Msg) {
         when (m.type) {
+            20 -> if (open) log("RTMP serveur : " + parseCmd(m.data).toString().take(300))
             1 -> if (m.data.size >= 4) inChunk = be32(m.data, 0) and 0x7FFFFFFF
             5 -> if (m.data.size >= 4) ackWindow = (be32(m.data, 0).toLong() and 0xFFFFFFFFL).coerceAtLeast(1)
             4 -> if (m.data.size >= 6 && m.data[1].toInt() == 6) {
