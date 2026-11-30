@@ -213,8 +213,16 @@ class MainActivity : Activity() {
             var frames = 0
             var t0 = System.currentTimeMillis()
             var warnedFormat = false
+            var empties = 0
             while (live) {
                 val f = c.liveFrame() ?: break
+                if (f.isEmpty()) {
+                    // La caméra n'a pas encore d'image prête : on réessaie sans rien afficher.
+                    if (empties++ % 50 == 0) log("Trame vide reçue ($empties)")
+                    Thread.sleep(40)
+                    continue
+                }
+                empties = 0
                 lastFrame = f
                 val bmp = BitmapFactory.decodeByteArray(f, 0, f.size)
                 if (bmp != null) {
@@ -247,7 +255,14 @@ class MainActivity : Activity() {
         if (live) return log("Arrête le live avant la photo")
         io.execute {
             status("Prise de vue…")
-            val p = c.takePicture(0)
+            val p = c.takePicture(0) { t ->
+                val tj = t.size > 2 && t[0] == 0xFF.toByte() && t[1] == 0xD8.toByte()
+                saveDownload(
+                    "cam360_miniature_${stamp()}." + if (tj) "jpg" else "bin",
+                    if (tj) "image/jpeg" else "application/octet-stream",
+                    t,
+                )
+            }
             if (p == null) {
                 status("Photo échouée (voir le journal)")
                 return@execute
