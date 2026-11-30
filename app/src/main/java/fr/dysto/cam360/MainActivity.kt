@@ -347,16 +347,10 @@ class MainActivity : Activity() {
             }
             val name = stamp()
             lastPhotoUri = saveDownload("cam360_photo_$name.jpg", "image/jpeg", p)
-            val o = BitmapFactory.Options().apply { inMutable = true }
-            val raw = BitmapFactory.decodeByteArray(p, 0, p.size, o)
-            if (raw != null) {
-                val fixed = SeamFix.apply(raw)
-                val bos = java.io.ByteArrayOutputStream()
-                fixed.compress(Bitmap.CompressFormat.JPEG, 95, bos)
-                saveDownload("cam360_photo_${name}_corrigee.jpg", "image/jpeg", bos.toByteArray())?.let { lastPhotoUri = it }
-                val small = Bitmap.createScaledBitmap(fixed, fixed.width / 2, fixed.height / 2, true)
-                runOnUiThread { imageView.setImageBitmap(small) }
-            }
+            // La photo de la caméra est déjà assemblée proprement : on la garde telle quelle.
+            val o = BitmapFactory.Options().apply { inSampleSize = 2 }
+            val small = BitmapFactory.decodeByteArray(p, 0, p.size, o)
+            if (small != null) runOnUiThread { imageView.setImageBitmap(small) }
             status("Photo enregistrée dans Téléchargements/Cam360")
         }
     }
@@ -379,7 +373,7 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_PICK && resultCode == RESULT_OK) {
-            data?.data?.let { openViewer(it, true) }
+            data?.data?.let { openViewer(it, false) }
         }
     }
 
