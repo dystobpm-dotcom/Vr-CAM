@@ -57,6 +57,12 @@ class RtmpPublisher(private val log: (String) -> Unit) {
     private var aBase = -1L
     @Volatile private var lastVTs = 0
     @Volatile private var lastATs = 0
+    @Volatile private var gen = 0
+    @Volatile private var closing = false
+    @Volatile private var reconnecting = false
+    @Volatile private var shift = 0L
+    private var lastUrl = ""
+    private var lastKey = ""
 
     // ------------------------------------------------------------------ lecture
 
@@ -325,8 +331,26 @@ class RtmpPublisher(private val log: (String) -> Unit) {
 
     // ------------------------------------------------------------------ connexion
 
-    /** Se connecte et lance la publication. [url] : rtmp://hôte/app (sans la clé), [key] : clé de stream. */
+    /** Se connecte (3 essais) et lance la publication. [url] : rtmp://hôte/app (sans la clé), [key] : clé de stream. */
     fun connect(url: String, key: String): Boolean {
+        lastUrl = url
+        lastKey = key
+        closing = false
+        for (i in 1..3) {
+            if (connectOnce(url, key)) return true
+            if (closing || i == 3) break
+            try { Thread.sleep(2500) } catch (_: Exception) {}
+        }
+        return false
+    }
+
+    private fun connectOnce(url: String, key: String): Boolean {
+        css.clear()
+        outChunk = 128
+        inChunk = 128
+        bytesIn = 0L
+        lastAck = 0L
+        ackWindow = 2_500_000L
         try {
             val u = url.trim().trimEnd('/')
             val m = Regex("^(rtmps?)://([^/:]+)(?::(\\d+))?/(.+)$").matchEntire(u)
@@ -464,25 +488,62 @@ class RtmpPublisher(private val log: (String) -> Unit) {
     }
 
     private fun fail(): Boolean {
-        close()
+        hardClose(false)
         return false
     }
 
+    private fun onLost() {
+        if (closing || reconnecting) return
+        reconnecting = true
+        Thread {
+            try {
+                open = false
+                gen++
+                try { sock?.close() } catch (_: Exception) {}
+                var n = 0
+                while (!closing && n < 30) {
+                    n++
+                    try { Thread.sleep(2000) } catch (_: Exception) {}
+                    if (closing) break
+                    log("RTMP : reconnexion ($n)…")
+                    queue.clear()
+                    if (connectOnce(lastUrl, lastKey)) {
+                        shift = (System.nanoTime() - clock0) / 1_000_000
+                        lastVTs = 0
+                        lastATs = 0
+                        waitKey = true
+                        buildVideoConfig()?.let { queue.add(Pkt(0, it)) }
+                        audioConfig()
+                        log("RTMP : reconnecté")
+                        return@Thread
+                    }
+                }
+                if (!closing) log("RTMP : reconnexion abandonnée")
+            } finally {
+                reconnecting = false
+            }
+        }.start()
+    }
+
     private fun startThreads() {
+        gen++
+        val g = gen
         // lecture : acquittements et pings du serveur
         Thread {
             try {
-                while (open) control(readMessage())
+                while (open && gen == g) control(readMessage())
             } catch (e: Exception) {
-                if (open) log("RTMP : connexion perdue (${e.message})")
-                open = false
+                if (open && gen == g) {
+                    log("RTMP : connexion perdue (${e.message})")
+                    onLost()
+                }
             }
         }.apply { isDaemon = true }.start()
         // envoi : file d'attente (ne bloque jamais l'encodeur)
         Thread {
             try {
-                while (open) {
-                    val p = queue.take()
+                while (open && gen == g) {
+                    val p = queue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
                     if (p.ts < 0) break
                     sendMsg(if (p.type == 8) 7 else 6, p.type, p.ts, streamId, p.data)
                     if (p.type == 8) aSent++ else vSent++
@@ -494,23 +555,30 @@ class RtmpPublisher(private val log: (String) -> Unit) {
                     }
                 }
             } catch (e: Exception) {
-                if (open) log("RTMP : envoi interrompu (${e.message})")
-                open = false
+                if (open && gen == g) {
+                    log("RTMP : envoi interrompu (${e.message})")
+                    onLost()
+                }
             }
         }.apply { isDaemon = true }.start()
     }
 
     fun close() {
+        closing = true
+        hardClose(true)
+    }
+
+    private fun hardClose(announce: Boolean) {
         val was = open
         open = false
+        gen++
         queue.clear()
-        queue.add(Pkt(-1, ByteArray(0)))
         try {
             sock?.close()
         } catch (_: Exception) {
         }
         sock = null
-        if (was) log("RTMP : diffusion arrêtée")
+        if (was && announce) log("RTMP : diffusion arrêtée")
     }
 
     // ------------------------------------------------------------------ vidéo
@@ -546,8 +614,15 @@ class RtmpPublisher(private val log: (String) -> Unit) {
                 8 -> pps = n
             }
         }
-        val a = sps ?: return
-        val b = pps ?: return
+        if (sps == null || pps == null) return
+        val cfg = buildVideoConfig() ?: return
+        configSent = true
+        if (open) queue.add(Pkt(0, cfg))
+    }
+
+    private fun buildVideoConfig(): ByteArray? {
+        val a = sps ?: return null
+        val b = pps ?: return null
         val o = ByteArrayOutputStream()
         o.write(0x17)
         o.write(0)
@@ -567,8 +642,7 @@ class RtmpPublisher(private val log: (String) -> Unit) {
         o.write(b.size ushr 8)
         o.write(b.size)
         o.write(b, 0, b.size)
-        configSent = true
-        if (open) queue.add(Pkt(0, o.toByteArray()))
+        return o.toByteArray()
     }
 
     /** Une image encodée (Annex B). */
@@ -586,7 +660,7 @@ class RtmpPublisher(private val log: (String) -> Unit) {
             basePts = ptsUs
             vOff = (System.nanoTime() - clock0) / 1_000_000
         }
-        val ts = (vOff + (ptsUs - basePts) / 1000).toInt().coerceAtLeast(lastVTs)
+        val ts = (vOff + (ptsUs - basePts) / 1000 - shift).toInt().coerceAtLeast(lastVTs)
         lastVTs = ts
         val o = ByteArrayOutputStream(annexB.size + 16)
         o.write(if (key) 0x17 else 0x27)
@@ -618,7 +692,7 @@ class RtmpPublisher(private val log: (String) -> Unit) {
             aBase = ptsUs
             aOff = (System.nanoTime() - clock0) / 1_000_000
         }
-        val ts = (aOff + (ptsUs - aBase) / 1000).toInt().coerceAtLeast(lastATs)
+        val ts = (aOff + (ptsUs - aBase) / 1000 - shift).toInt().coerceAtLeast(lastATs)
         lastATs = ts
         val o = ByteArray(raw.size + 2)
         o[0] = 0xAF.toByte()
