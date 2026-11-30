@@ -50,6 +50,10 @@ class HaCam(
         private val TAKE_PICTURE = c(122, 1, 5, 0, 0, 0, 0, 0, 2)
         private val CHECK_CAPTURE = c(122, 2, 5)
         private val READ_PIC_BUF = c(122, 5, 2)
+        private val CHECK_LIVE_STATUS = c(122, 2, 1)
+        private val CHECK_LIVE_STOP = c(122, 2, 2)
+        private val CLEAR_PIC_BUF = c(122, 1, -123)
+        private val GET_PIC_THUMBNAIL = c(122, 5, 3)
 
         fun hex(b: ByteArray?, max: Int = 48): String {
             if (b == null) return "null"
@@ -162,22 +166,65 @@ class HaCam(
 
     fun cameraInfo(): ByteArray? = transact(GET_CAMERA_INFO)
 
+    /** Démarre le live : START, pause 500 ms, puis vérifie l'état (comme le pilote d'origine). */
     fun startLiveView(): Boolean {
         val r = transact(START_LIVE)
         log("START_LIVE_VIEW -> ${hex(r)}")
-        return r != null
+        if (r == null) return false
+        Thread.sleep(500)
+        repeat(6) { n ->
+            if (liveViewReady()) {
+                log("Live view prêt (essai ${n + 1})")
+                return true
+            }
+            Thread.sleep(500)
+        }
+        log("Live view jamais confirmé prêt : on essaie quand même")
+        return true
+    }
+
+    /** Vrai si le premier octet de la réponse n'est ni 1 ni 3 (logique du pilote d'origine). */
+    private fun liveViewReady(): Boolean {
+        val r = transact(CHECK_LIVE_STATUS) ?: return false
+        log("CHECK_LIVE_VIEW_STATUS -> ${hex(r, 16)}")
+        return r.isNotEmpty() && r[0].toInt() != 1 && r[0].toInt() != 3
     }
 
     fun stopLiveView() {
         val r = transact(STOP_LIVE)
         log("STOP_LIVE_VIEW -> ${hex(r)}")
+        Thread.sleep(200)
+        val s = transact(CHECK_LIVE_STOP)
+        log("CHECK_LIVE_STOP -> ${hex(s, 16)}")
+        if (s != null && s.isNotEmpty() && (s[0].toInt() == 1 || s[0].toInt() == 3)) Thread.sleep(500)
+        liveWarmed = true
     }
 
-    /** Reçoit une image complète du live (assemblée à partir de fragments). */
+    private var liveWarmed = false
+    private var dbgFrames = 0
+
+    /** Le pilote d'origine amorce le live view une fois avant la première photo. */
+    private fun warmUpLiveView() {
+        if (liveWarmed) return
+        log("Amorçage du live view (nécessaire avant une photo)…")
+        startLiveView()
+        val f = liveFrame()
+        log("Trame d'amorçage : ${f?.size ?: -1} octets")
+        stopLiveView()
+    }
+
+    /**
+     * Reçoit une image du live (assemblée à partir de fragments).
+     * Retourne un tableau VIDE si la caméra n'a pas encore d'image prête.
+     */
     fun liveFrame(): ByteArray? {
         val out = ByteArrayOutputStream()
         repeat(200) {
             val r = transact(GET_FRAME) ?: return null
+            if (dbgFrames < 4) {
+                dbgFrames++
+                log("GET_LIVE_VIEW_FRAME brut -> ${hex(r, 40)}")
+            }
             if (r.size < 32) {
                 log("Fragment trop court : ${hex(r)}")
                 return null
@@ -194,34 +241,72 @@ class HaCam(
         return null
     }
 
-    /** Déclenche une photo puis récupère l'image. Orientation : 0, 90, 180 ou 270. */
-    fun takePicture(orientation: Int = 0): ByteArray? {
+    /**
+     * Séquence du pilote d'origine : amorçage, vidage du buffer, prise de vue, puis attente
+     * (1 = réessayer, 0 = miniature dispo, 3 = image prête) et lecture par morceaux.
+     * Orientation : 0, 90, 180 ou 270.
+     */
+    fun takePicture(orientation: Int = 0, onThumbnail: ((ByteArray) -> Unit)? = null): ByteArray? {
+        warmUpLiveView()
+        log("CLEAR_PIC_BUF -> ${hex(transact(CLEAR_PIC_BUF), 16)}")
         val cmd = TAKE_PICTURE.copyOf()
         cmd[8] = orientation.toByte()
-        log("TAKE_PICTURE -> ${hex(transact(cmd))}")
+        log("TAKE_PICTURE -> ${hex(transact(cmd), 16)}")
 
-        var ready = false
-        for (n in 0 until 60) {
-            Thread.sleep(250)
+        var lastStatus = -2
+        var thumbDone = false
+        for (n in 0 until 120) {
+            Thread.sleep(500)
             val s = transact(CHECK_CAPTURE) ?: return null
-            val st = if (s.isEmpty()) -1 else s[0].toInt() and 0xFF
-            if (n < 5 || st != 1) log("CHECK_CAPTURE statut $st : ${hex(s, 24)}")
-            if (st == 0 || st == 3) {
-                ready = true
-                break
+            if (s.isEmpty()) {
+                log("CHECK_CAPTURE : réponse vide")
+                return null
+            }
+            val st = s[0].toInt() and 0xFF
+            if (st != lastStatus) {
+                log("CHECK_CAPTURE statut $st : ${hex(s, 24)}")
+                lastStatus = st
+            }
+            when (st) {
+                1 -> Unit
+                0 -> if (!thumbDone) {
+                    thumbDone = true
+                    val t = getThumbnail()
+                    log("Miniature : ${t?.size ?: -1} octets")
+                    if (t != null && t.isNotEmpty()) onThumbnail?.invoke(t)
+                }
+                3 -> return readPicture()
+                else -> {
+                    log("CHECK_CAPTURE statut inattendu $st")
+                    return null
+                }
             }
         }
-        if (!ready) {
-            log("La caméra n'a pas confirmé la prise de vue")
+        log("Délai dépassé : la caméra n'a jamais annoncé l'image prête")
+        return null
+    }
+
+    private fun getThumbnail(): ByteArray? {
+        val r = transact(GET_PIC_THUMBNAIL) ?: return null
+        if (r.size < 20) {
+            log("GET_PIC_THUMBNAIL trop court : ${hex(r)}")
             return null
         }
+        val len = le32(r, 16)
+        if (len < 0 || 20 + len > r.size) {
+            log("GET_PIC_THUMBNAIL longueur invalide ($len) : ${hex(r, 40)}")
+            return null
+        }
+        return r.copyOfRange(20, 20 + len)
+    }
 
+    private fun readPicture(): ByteArray? {
         val out = ByteArrayOutputStream()
         var received = 0
         repeat(5000) {
-            val cmd2 = READ_PIC_BUF.copyOf()
-            for (k in 0 until 4) cmd2[8 + k] = ((received ushr (8 * k)) and 0xFF).toByte()
-            val r = transact(cmd2) ?: return null
+            val cmd = READ_PIC_BUF.copyOf()
+            for (k in 0 until 4) cmd[8 + k] = ((received ushr (8 * k)) and 0xFF).toByte()
+            val r = transact(cmd) ?: return null
             if (r.size < 20) {
                 log("READ_PIC_BUF trop court : ${hex(r)}")
                 return null
@@ -238,6 +323,7 @@ class HaCam(
                 return out.toByteArray()
             }
         }
+        log("Photo jamais terminée (5000 morceaux)")
         return null
     }
 
