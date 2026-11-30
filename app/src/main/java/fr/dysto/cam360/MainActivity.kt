@@ -131,6 +131,7 @@ class MainActivity : Activity() {
         recButton = button("Enregistrer ●") { toggleRec() }
         root.addView(row(recButton))
         root.addView(row(button("Retourner 180°") { flip() }, button("Ouvrir une photo") { pickImage() }))
+        root.addView(row(button("Sonder la caméra") { probeCamera() }))
 
         val w = resources.displayMetrics.widthPixels - dp(24)
         val box = FrameLayout(this).apply {
@@ -276,6 +277,12 @@ class MainActivity : Activity() {
             }
             status("Connecté à la caméra")
         }
+    }
+
+    private fun probeCamera() {
+        val c = cam ?: return log("Pas connecté")
+        if (live) return log("Arrête le live avant la sonde")
+        io.execute { c.probe() }
     }
 
     private fun toggleRec() {
