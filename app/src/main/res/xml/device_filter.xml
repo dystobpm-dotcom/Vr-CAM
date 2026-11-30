@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Huawei CV60 / "HA CAM" : VID 0x12D1 = 4817, PID 0x109B = 4251 -->
+    <usb-device vendor-id="4817" product-id="4251" />
+</resources>
