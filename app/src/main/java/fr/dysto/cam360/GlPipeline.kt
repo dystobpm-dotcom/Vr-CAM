@@ -421,8 +421,6 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
                 f.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                 f.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                f.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileMain)
-                if (Build.VERSION.SDK_INT >= 29) f.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 val e = MediaCodec.createEncoderByType("video/avc")
                 e.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 val s = e.createInputSurface()
