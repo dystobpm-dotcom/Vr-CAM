@@ -23,7 +23,6 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
-import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -53,12 +52,6 @@ class MainActivity : Activity() {
     private lateinit var textureView: TextureView
     private lateinit var liveButton: Button
     private lateinit var recButton: Button
-    private lateinit var streamButton: Button
-    private lateinit var urlField: EditText
-    private lateinit var keyField: EditText
-    @Volatile private var streaming = false
-    private var audioStream: AudioStreamer? = null
-    private var askedMic = false
     @Volatile private var pipe: GlPipeline? = null
     private val recLock = Any()
     private var recUri: Uri? = null
@@ -140,25 +133,6 @@ class MainActivity : Activity() {
         root.addView(row(recButton))
         root.addView(row(button("Retourner 180°") { flip() }, button("Ouvrir une photo") { pickImage() }))
         root.addView(row(button("Sonder la caméra") { probeCamera() }))
-
-        val prefs = getSharedPreferences("cam360", Context.MODE_PRIVATE)
-        urlField = EditText(this).apply {
-            hint = "rtmp://live.restream.io/live"
-            setText(prefs.getString("url", "rtmp://live.restream.io/live"))
-            setSingleLine(true)
-            textSize = 13f
-        }
-        keyField = EditText(this).apply {
-            hint = "Clé de stream (Restream)"
-            setText(prefs.getString("key", ""))
-            setSingleLine(true)
-            textSize = 13f
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        root.addView(urlField)
-        root.addView(keyField)
-        streamButton = button("Diffuser ●") { toggleStream() }
-        root.addView(row(streamButton))
 
         val w = resources.displayMetrics.widthPixels - dp(24)
         val box = FrameLayout(this).apply {
@@ -295,7 +269,6 @@ class MainActivity : Activity() {
             }
             live = false
             stopRecording()
-            synchronized(recLock) { stopStreamUi() }
             dec.release()
             pipe = null
             gl.release()
@@ -313,52 +286,6 @@ class MainActivity : Activity() {
         io.execute { c.probe() }
     }
 
-    private fun toggleStream() {
-        if (!streaming && !askedMic && Build.VERSION.SDK_INT >= 23 &&
-            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            askedMic = true
-            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 7)
-            log("Autorise le micro, puis appuie de nouveau sur Diffuser")
-            return
-        }
-        Thread {
-            synchronized(recLock) {
-                if (streaming) {
-                    stopStreamUi()
-                    return@Thread
-                }
-                val g = pipe
-                if (!live || g == null) return@Thread log("Lance d'abord le live")
-                if (recUri != null) return@Thread log("Arrête l'enregistrement avant de diffuser")
-                val url = urlField.text.toString().trim()
-                val key = keyField.text.toString().trim()
-                if (key.isEmpty()) return@Thread log("Saisis la clé de stream")
-                getSharedPreferences("cam360", Context.MODE_PRIVATE).edit()
-                    .putString("url", url).putString("key", key).apply()
-                val pub = RtmpPublisher(this::log)
-                if (!pub.connect(url, key)) return@Thread
-                if (g.startStreaming(pub)) {
-                    streaming = true
-                    audioStream = AudioStreamer(pub, this::log).also { it.start() }
-                    runOnUiThread { streamButton.text = "Stop diffusion ■" }
-                    log("Diffusion en cours")
-                } else {
-                    pub.close()
-                }
-            }
-        }.start()
-    }
-
-    private fun stopStreamUi() {
-        if (!streaming) return
-        streaming = false
-        audioStream?.stop()
-        audioStream = null
-        pipe?.stopRecording()
-        runOnUiThread { streamButton.text = "Diffuser ●" }
-    }
-
     private fun toggleRec() {
         Thread {
             synchronized(recLock) {
@@ -370,7 +297,6 @@ class MainActivity : Activity() {
     private fun startRec() {
         val g = pipe
         if (!live || g == null) return log("Lance d'abord le live")
-        if (streaming) return log("Arrête la diffusion avant d'enregistrer")
         try {
             val v = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, "cam360_video_${stamp()}.mp4")
