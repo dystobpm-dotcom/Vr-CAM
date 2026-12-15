@@ -19,6 +19,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -61,6 +63,11 @@ class MainActivity : Activity() {
 
     @Volatile private var live = false
     private var flipped = false
+    private lateinit var lookButton: Button
+    @Volatile private var lookOn = false
+    private var lookYaw = 0f
+    private var lookPitch = 0f
+    private var lookFov = 75f
     private var lastPhotoUri: Uri? = null
 
     private val permReceiver = object : BroadcastReceiver() {
@@ -132,6 +139,8 @@ class MainActivity : Activity() {
         recButton = button("Enregistrer ●") { toggleRec() }
         root.addView(row(recButton))
         root.addView(row(button("Retourner 180°") { flip() }, button("Ouvrir une photo") { pickImage() }))
+        lookButton = button("Regarder autour : non") { toggleLook() }
+        root.addView(row(lookButton))
         root.addView(row(button("Sonder la caméra") { probeCamera() }))
 
         val w = resources.displayMetrics.widthPixels - dp(24)
@@ -140,6 +149,41 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(w, w / 2)
         }
         textureView = TextureView(this)
+        val scaler = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(d: ScaleGestureDetector): Boolean {
+                    lookFov = (lookFov / d.scaleFactor).coerceIn(30f, 110f)
+                    pushLook()
+                    return true
+                }
+            },
+        )
+        var lx = 0f
+        var ly = 0f
+        textureView.setOnTouchListener { v, e ->
+            if (!lookOn) return@setOnTouchListener false
+            v.parent?.requestDisallowInterceptTouchEvent(true)
+            scaler.onTouchEvent(e)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                    lx = e.x
+                    ly = e.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!scaler.isInProgress && e.pointerCount == 1 && v.height > 0) {
+                        val k = lookFov / v.height
+                        val s = if (flipped) -1f else 1f
+                        lookYaw -= (e.x - lx) * k * s
+                        lookPitch = (lookPitch + (e.y - ly) * k * s).coerceIn(-90f, 90f)
+                        pushLook()
+                    }
+                    lx = e.x
+                    ly = e.y
+                }
+            }
+            true
+        }
         imageView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
@@ -169,6 +213,17 @@ class MainActivity : Activity() {
     }
 
     private fun status(msg: String) = runOnUiThread { statusView.text = msg }
+
+    private fun pushLook() {
+        pipe?.setLookAround(lookOn, lookYaw, lookPitch, lookFov)
+    }
+
+    /** Aperçu en vue 360° : glisser = tourner, pincer = zoomer. Aucun effet sur les photos/vidéos enregistrées. */
+    private fun toggleLook() {
+        lookOn = !lookOn
+        lookButton.text = if (lookOn) "Regarder autour : OUI (glisse / pince)" else "Regarder autour : non"
+        pushLook()
+    }
 
     private fun flip() {
         flipped = !flipped
@@ -246,6 +301,7 @@ class MainActivity : Activity() {
                 return@execute
             }
             pipe = gl
+            gl.setLookAround(lookOn, lookYaw, lookPitch, lookFov)
             val dec = LiveDecoder(surface, this::log)
             if (c.startLiveView()) {
                 var frames = 0
