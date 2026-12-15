@@ -48,6 +48,13 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
     private var progEst = 0
     private var fbo = 0
     private var estTex = 0
+    private var progView = 0
+    private var flatFbo = 0
+    private var flatTex = 0
+    @Volatile private var lookOn = false
+    @Volatile private var lookYaw = 0f
+    @Volatile private var lookPitch = 0f
+    @Volatile private var lookFov = 75f
     private val ga1 = floatArrayOf(1f, 1f, 1f)
     private val ga2 = floatArrayOf(1f, 1f, 1f)
     private val gb1 = FloatArray(36)
@@ -97,6 +104,31 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
         "  vec3 ga = mix(uA2, uA1, t);\n" +
         "  vec3 gb = mix(b2, b1, t);\n" +
         "  gl_FragColor = vec4(clamp(c * ga + gb, 0.0, 1.0), 1.0);\n" +
+        "}\n"
+
+    /** Vue 360° : on regarde à l'intérieur de la sphère, dans la direction (lacet, tangage) avec un champ vertical donné. */
+    private val fsView = "#ifdef GL_FRAGMENT_PRECISION_HIGH\n" +
+        "precision highp float;\n" +
+        "#else\n" +
+        "precision mediump float;\n" +
+        "#endif\n" +
+        "varying vec2 vUv;\n" +
+        "uniform sampler2D uFlat;\n" +
+        "uniform float uYaw;\n" +
+        "uniform float uPitch;\n" +
+        "uniform float uTanH;\n" +
+        "uniform float uAspect;\n" +
+        "void main(){\n" +
+        "  vec2 p = (vUv - 0.5) * 2.0 * uTanH;\n" +
+        "  vec3 d = vec3(p.x * uAspect, p.y, 1.0);\n" +
+        "  float cp = cos(uPitch); float sp = sin(uPitch);\n" +
+        "  d = vec3(d.x, d.y * cp + d.z * sp, -d.y * sp + d.z * cp);\n" +
+        "  float cy = cos(uYaw); float sy = sin(uYaw);\n" +
+        "  d = vec3(d.x * cy + d.z * sy, d.y, -d.x * sy + d.z * cy);\n" +
+        "  float lon = atan(d.x, d.z);\n" +
+        "  float lat = atan(d.y, length(d.xz));\n" +
+        "  vec2 uv = vec2(lon / 6.2831853 + 0.5, lat / 3.1415927 + 0.5);\n" +
+        "  gl_FragColor = vec4(texture2D(uFlat, uv).rgb, 1.0);\n" +
         "}\n"
 
     private val fsEst = "#extension GL_OES_EGL_image_external : require\n" +
@@ -185,6 +217,21 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
 
         progMain = program(fsMain)
         progEst = program(fsEst)
+        progView = program(fsView)
+
+        GLES20.glGenTextures(1, t, 0)
+        flatTex = t[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, flatTex)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, W, H, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glGenFramebuffers(1, t, 0)
+        flatFbo = t[0]
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, flatFbo)
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, flatTex, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
 
         GLES20.glGenTextures(1, t, 0)
         estTex = t[0]
@@ -203,6 +250,32 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
         st.setOnFrameAvailableListener({ h.post { draw() } }, h)
         inST = st
         inputSurface = Surface(st)
+    }
+
+    /** Active la vue 360° de l'aperçu (lacet/tangage en degrés, champ vertical en degrés). N'affecte pas l'enregistrement. */
+    fun setLookAround(on: Boolean, yaw: Float, pitch: Float, fov: Float) {
+        lookYaw = yaw
+        lookPitch = pitch
+        lookFov = fov
+        lookOn = on
+    }
+
+    private fun drawView(sw: Int, sh: Int) {
+        val p = progView
+        GLES20.glUseProgram(p)
+        val pos = GLES20.glGetAttribLocation(p, "aPos")
+        GLES20.glEnableVertexAttribArray(pos)
+        quad.position(0)
+        GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 8, quad)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, flatTex)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uFlat"), 0)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uYaw"), Math.toRadians(lookYaw.toDouble()).toFloat())
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uPitch"), Math.toRadians(lookPitch.toDouble()).toFloat())
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uTanH"), Math.tan(Math.toRadians(lookFov / 2.0)).toFloat())
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uAspect"), sw.toFloat() / sh.toFloat())
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(pos)
     }
 
     private fun drawQuad(prog: Int) {
@@ -309,8 +382,18 @@ class GlPipeline(private val out: SurfaceTexture, private val log: (String) -> U
             EGL14.eglQuerySurface(dpy, winSurf, EGL14.EGL_WIDTH, sz, 0)
             val sw = sz[0]
             EGL14.eglQuerySurface(dpy, winSurf, EGL14.EGL_HEIGHT, sz, 0)
-            GLES20.glViewport(0, 0, sw, sz[0])
-            drawQuad(progMain)
+            val sh = sz[0]
+            if (lookOn) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, flatFbo)
+                GLES20.glViewport(0, 0, W, H)
+                drawQuad(progMain)
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                GLES20.glViewport(0, 0, sw, sh)
+                drawView(sw, sh)
+            } else {
+                GLES20.glViewport(0, 0, sw, sh)
+                drawQuad(progMain)
+            }
             EGL14.eglSwapBuffers(dpy, winSurf)
             if (recording && encSurf != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglMakeCurrent(dpy, encSurf, encSurf, ctx)
